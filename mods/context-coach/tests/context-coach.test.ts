@@ -432,6 +432,152 @@ describe('context-coach', () => {
     })
   })
 
+  describe('auto handoff', () => {
+    const FILE = '/Users/x/.agents/handoffs/-Users-x-wt.abc123def456/latest.md'
+    const write = { tool: 'Write', file_path: FILE, content: '# Work' } as any
+    // The mod does not wait for its own prompt or /clear, so let them land before looking.
+    const settle = () => new Promise<void>(r => setTimeout(r, 5))
+    const idle = async ($: any) => {
+      await settle()
+      await $.session.state({ status: 'idle' })
+      await settle()
+    }
+
+    // A session with auto handoff at `percent` of a 400K compaction window (the model's own is 1M).
+    async function session($: any, on: On, percent: string | undefined, sent: any[], ran: string[], refuse = { clear: false }) {
+      const toasts: string[] = []
+      on('ui.toast', ($, e) => {
+        toasts.push(e.text)
+        return { value: undefined }
+      })
+      on('session.measure', ($, e) => ({ changed: e.changed }))
+      on('session.state', ($, e) => ({ status: e.status }) as any)
+      on('session.stop', () => ({ isTurnRunning: true }) as any)
+      on('session.end', ($, e) => ({ sessionId: e.sessionId }) as any)
+      on('session.start', ($, e) => ({ cwd: e.cwd }) as any)
+      on('command.register', () => ({ value: undefined }) as any)
+      on('tool.call', () => ({ result: {} }) as any)
+      on('env.get', ($, e) => ({
+        value: ((e as any).name ?? (e as any).key) === 'X_HARNESS_CONTEXT_AUTO_HANDOFF' ? percent : undefined,
+      }) as any)
+      on('session.usage', () => ({
+        value: { context: { tokens: 1, window: 1_000_000, breakdown: { rawMaxTokens: 400_000, categories: [] } } },
+      }) as any)
+      on('prompt.submit', ($, e) => {
+        if (e.origin.kind === 'plugin') sent.push(e.text)
+        return { text: e.text, context: e.context }
+      })
+      on('command.run', ($, e) => {
+        if (refuse.clear) throw new Error('a dialog is open')
+        ran.push(e.command)
+        return { text: '' } as any
+      })
+      await $.session.start({ cwd: '/tmp' } as any)
+      return toasts
+    }
+
+    test('asks once past the line, then clears and continues from the handoff', async ($, on) => {
+      const sent: string[] = []
+      const ran: string[] = []
+      await session($, on, '68', sent, ran)
+
+      await $.session.measure(measure(271_000))
+      expect(sent).toEqual([])
+      await $.session.measure(measure(273_000))
+      await $.session.measure(measure(280_000))
+      expect(sent.length).toBe(1)
+      expect(sent[0]).toMatch(/used 68% of its context window.*run \/handoff/)
+
+      await $.tool.call(write)
+      expect(ran).toEqual([])
+      await idle($)
+      expect(ran).toEqual(['clear'])
+      expect(sent.length).toBe(2)
+      expect(sent[1]).toContain(FILE)
+
+      await idle($)
+      expect(ran).toEqual(['clear'])
+    })
+
+    test('stays off when it is not set, and a handoff written by hand never clears', async ($, on) => {
+      const sent: string[] = []
+      const ran: string[] = []
+      await session($, on, undefined, sent, ran)
+      await $.session.measure(measure(100_000))
+      await $.session.measure(measure(390_000))
+      await $.tool.call(write)
+      await idle($)
+      expect(sent).toEqual([])
+      expect(ran).toEqual([])
+    })
+
+    test('a session that starts above the line is left alone, so two cannot swap forever', async ($, on) => {
+      const sent: string[] = []
+      await session($, on, '68', sent, [])
+      await $.session.measure(measure(300_000))
+      await $.session.measure(measure(310_000))
+      expect(sent).toEqual([])
+    })
+
+    test('asks again when the turn ended without a handoff', async ($, on) => {
+      const sent: string[] = []
+      const ran: string[] = []
+      await session($, on, '68', sent, ran)
+      await $.session.measure(measure(100_000))
+      await $.session.measure(measure(280_000))
+      await idle($)
+      expect(ran).toEqual([])
+      await $.session.measure(measure(285_000))
+      await settle()
+      expect(sent.length).toBe(2)
+    })
+
+    test('Esc calls it off until the context shrinks', async ($, on) => {
+      const sent: string[] = []
+      const ran: string[] = []
+      await session($, on, '68', sent, ran)
+      await $.session.measure(measure(100_000))
+      await $.session.measure(measure(280_000))
+      await $.tool.call(write)
+      await $.session.stop({ source: 'person' } as any)
+      await idle($)
+      await $.session.measure(measure(290_000))
+      expect(ran).toEqual([])
+      expect(sent.length).toBe(1)
+
+      await $.session.measure(measure(50_000))
+      await $.session.measure(measure(280_000))
+      await settle()
+      expect(sent.length).toBe(2)
+    })
+
+    test('a prompt typed after the handoff was written gets a new handoff, not a swap', async ($, on) => {
+      const sent: string[] = []
+      const ran: string[] = []
+      await session($, on, '68', sent, ran)
+      await $.session.measure(measure(100_000))
+      await $.session.measure(measure(280_000))
+      await $.tool.call(write)
+      await $.prompt.submit(type('one more thing'))
+      await idle($)
+      expect(ran).toEqual([])
+      await $.session.measure(measure(285_000))
+      await settle()
+      expect(sent.length).toBe(2)
+    })
+
+    test('says why when the fresh session does not start', async ($, on) => {
+      const sent: string[] = []
+      const toasts = await session($, on, '68', sent, [], { clear: true })
+      await $.session.measure(measure(100_000))
+      await $.session.measure(measure(280_000))
+      await $.tool.call(write)
+      await idle($)
+      expect(sent.length).toBe(1)
+      expect(toasts[toasts.length - 1]).toMatch(/did not start.*Run \/clear/)
+    })
+  })
+
   describe('custom shared thresholds', () => {
     test('uses X_HARNESS_CONTEXT_YELLOW and X_HARNESS_CONTEXT_RED in toasts, notes, and distance text', async ($, on) => {
       const notes: string[] = []

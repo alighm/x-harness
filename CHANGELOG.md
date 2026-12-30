@@ -7,6 +7,7 @@ All notable changes to `x-harness` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **`context-coach` auto handoff (opt-in):** With `context.autoHandoffPercent` (or `X_HARNESS_CONTEXT_AUTO_HANDOFF`) set, a Claude Code session that reaches that share of its context window writes its `/handoff`, clears itself once idle, and carries on as a fresh session from the handoff.
 - **Update command & release notes (`x-harness update` / `x-harness upgrade`):** One-command self-update that fetches the latest `x-harness`, shows release notes and local install changes vs your current version, fast-forwards the checkout safely, and re-runs `init` to refresh hooks, skills, MCP configs, and extensions (`--check` / `--dry-run`, `--no-pull`, `--no-init`, `--json`). Also adds `x-harness --version` and version/commit reporting in `x-harness status`.
 - **Native auto-wake outside tmux (`src/wake.mjs`):** Automatically wakes idle coding sessions without stealing focus in **iTerm2**, **Ghostty (1.3+)**, **macOS Terminal.app**, and **VS Code / Cursor** integrated terminals (via a bundled zero-dependency wake extension installed by `x-harness init`, opt out with `--no-vscode-ext`) (#24).
 - **Hook-driven attention state & iTerm alerts (`src/agent-alerts.mjs`):** Marks Claude Code panes `blocked` at permission/elicitation prompts and `done` when a turn finishes in a background pane, storing state in tmux `@agent_state` and the SQLite `attention` column and emitting OSC 9 iTerm alerts (opt out via `X_HARNESS_ALERTS=0` or `~/.config/x-harness/config.json`) (#21).

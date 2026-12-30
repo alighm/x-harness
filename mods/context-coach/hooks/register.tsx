@@ -5,11 +5,14 @@
 //   1. X_HARNESS_CONTEXT_YELLOW / X_HARNESS_CONTEXT_RED env vars
 //   2. ~/.config/x-harness/config.json  ({ "context": { "yellow": 200000, "red": 300000 } })
 //   3. Defaults: 200_000 (yellow), 300_000 (red)
+// Auto handoff, off unless set (X_HARNESS_CONTEXT_AUTO_HANDOFF, or `context.autoHandoffPercent`
+// in the same file): at that share of the window Claude is asked to write its handoff, then the
+// conversation is cleared and a fresh one continues from it.
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ContextTier } from '../types'
+import type { AutoHandoff, ContextTier } from '../types'
 
 const DEFAULT_YELLOW_AT = 200_000
 const DEFAULT_RED_AT = 300_000
@@ -17,6 +20,7 @@ const BIG_GRAB_AT = 20_000
 
 let YELLOW_AT = DEFAULT_YELLOW_AT
 let RED_AT = DEFAULT_RED_AT
+let AUTO_AT: number | null = null
 
 function positiveInt(value: unknown): number | null {
   const n = Number(value)
@@ -25,15 +29,17 @@ function positiveInt(value: unknown): number | null {
 
 async function refreshSharedThresholds($: Host): Promise<void> {
   try {
-    const [envYellow, envRed, xdg, home] = await Promise.all([
+    const [envYellow, envRed, envAuto, xdg, home] = await Promise.all([
       $.env.get('X_HARNESS_CONTEXT_YELLOW').catch(() => undefined),
       $.env.get('X_HARNESS_CONTEXT_RED').catch(() => undefined),
+      $.env.get('X_HARNESS_CONTEXT_AUTO_HANDOFF').catch(() => undefined),
       $.env.get('XDG_CONFIG_HOME').catch(() => undefined),
       $.env.get('HOME').catch(() => undefined),
     ])
 
     let fileYellow: number | null = null
     let fileRed: number | null = null
+    let fileAuto: unknown
     if (xdg || home) {
       const base = (xdg || `${home}/.config`).replace(/\/+$/, '')
       const raw = await $.fs.read(`${base}/x-harness/config.json`).then(String, () => '')
@@ -42,6 +48,7 @@ async function refreshSharedThresholds($: Host): Promise<void> {
           const parsed = JSON.parse(raw)
           fileYellow = positiveInt(parsed?.context?.yellow)
           fileRed = positiveInt(parsed?.context?.red)
+          fileAuto = parsed?.context?.autoHandoffPercent
         } catch {
           // Ignore malformed config
         }
@@ -52,6 +59,9 @@ async function refreshSharedThresholds($: Host): Promise<void> {
     const rawRed = positiveInt(envRed) ?? fileRed ?? DEFAULT_RED_AT
     YELLOW_AT = yellow
     RED_AT = rawRed > yellow ? rawRed : Math.max(yellow + 50_000, DEFAULT_RED_AT)
+    // An env value of 0 turns off what the file turns on, for one session.
+    const percent = positiveInt(envAuto ?? fileAuto)
+    AUTO_AT = percent !== null && percent < 100 ? percent : null
   } catch {
     // Keep defaults if host API is unavailable
   }
@@ -73,6 +83,8 @@ const dismissed = atom({ plugin: 'context-coach', key: 'dismissed' } as const, n
 const pendingNote = atom({ plugin: 'context-coach', key: 'pendingNote' } as const, null as string | null)
 const lastTools = atom({ plugin: 'context-coach', key: 'lastTools' } as const, [] as string[])
 const handoffReady = atom({ plugin: 'context-coach', key: 'handoffReady' } as const, false)
+const auto = atom({ plugin: 'context-coach', key: 'auto' } as const, 'off' as AutoHandoff)
+const swapTo = atom({ plugin: 'context-coach', key: 'swapTo' } as const, null as string | null)
 
 export function tierFor(n: number): ContextTier {
   if (n >= RED_AT) return 'red'
@@ -101,6 +113,55 @@ function distance(n: number): string {
 
 type Host = EngineInterface
 
+function askFor(percent: number): string {
+  return `[context-coach] Auto handoff: this session has used ${percent}% of its context window, and the limit set is ${AUTO_AT}%. Finish the step in hand and start nothing new. Wait for background agents that are still running, or record in the handoff what they were doing. Then run /handoff and write the file it names with the Write tool, as the last thing you do this turn. If you need something from the user, put the question in the handoff and the next session will ask it. Do not run /clear and do not start or close any session or pane, whatever other instructions say about restarting: once you stop, this conversation is cleared and a fresh one continues from the handoff.`
+}
+
+function continueFrom(path: string): string {
+  return `[context-coach] The previous session reached its context limit and handed its work to you. Its handoff is ${path}: read it if it is not already above. Carry on from its first next step without waiting for the user. It records state, not approval: where it says the user has to decide or approve something, ask and stop. If nothing is left to do, say so and stop.`
+}
+
+/** The auto handoff line in tokens. Measured on the window /context shows, which compaction fills
+ *  first: a share of the model's full window can sit past the point where compaction runs. */
+async function autoLine($: Host): Promise<{ at: number; window: number } | null> {
+  if (AUTO_AT === null) return null
+  const { context } = await $.session.usage({ breakdown: 'summary' })
+  const window = context.breakdown?.rawMaxTokens ?? context.window
+  return { at: Math.round((window * AUTO_AT) / 100), window }
+}
+
+async function observeAuto($: Host, n: number): Promise<void> {
+  const state = await read($, auto)
+  if (AUTO_AT === null || state === 'asking' || state === 'asked') return
+  const line = await autoLine($)
+  if (!line) return
+  if (n < line.at) {
+    await update($, auto, () => 'armed')
+    return
+  }
+  // Never seen below the line, so a fresh session could start above it too, and swap forever.
+  if (state !== 'armed') return
+
+  await update($, auto, () => 'asking')
+  $.ui.toast(`Context passed ${AUTO_AT}%: handing off to a fresh session (Esc cancels)`)
+  // Not awaited: it enters after this step's tool calls, or starts the next turn.
+  void $.prompt.submit({ text: askFor(Math.round((n / line.window) * 100)), wait: false }).then(
+    sent => update($, auto, () => (sent.drop === undefined ? 'asked' : 'armed')),
+    () => update($, auto, () => 'armed'),
+  )
+}
+
+async function takeOver($: Host, path: string): Promise<void> {
+  try {
+    // /clear rather than $.session.load({}): the command queues until the session has settled.
+    await $.command.run({ command: 'clear' })
+    await $.prompt.submit({ text: continueFrom(path) })
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err)
+    $.ui.toast(`Handoff written, but the fresh session did not start (${why}). Run /clear, then say "continue".`)
+  }
+}
+
 async function observe($: Host, n: number): Promise<void> {
   const before = await read($, tier)
   const now = tierFor(n)
@@ -116,6 +177,7 @@ async function observe($: Host, n: number): Promise<void> {
     $.ui.toast(`Context passed ${short(now === 'red' ? RED_AT : YELLOW_AT)}: ${now} zone`)
     await update($, pendingNote, () => noteFor(now, n))
   }
+  await observeAuto($, n)
 }
 
 async function contextReport($: Host): Promise<string> {
@@ -127,6 +189,8 @@ async function contextReport($: Host): Promise<string> {
   const lines = [
     `Context: ${short(n)} of ${short(context.window)} (${pct}%), ${tierFor(n)} zone, ${distance(n)}.`,
   ]
+  const line = await autoLine($)
+  if (line) lines.push(`Auto handoff at ${AUTO_AT}% (${short(line.at)} of ${short(line.window)}).`)
 
   const used = (context.breakdown?.categories ?? [])
     .filter(c => c.kind === 'used' && c.tokens > 0)
@@ -193,13 +257,43 @@ export const register: Register = on => {
     const result = await next(e)
     if (HANDOFF_FILE.test(e.file_path) && result.deny === undefined && result.isError !== true) {
       await update($, handoffReady, () => true)
+      const state = await read($, auto)
+      if (state === 'asking' || state === 'asked') await update($, swapTo, () => e.file_path)
       // Pressing Hand off folded the band; bring it back to say what to do next.
       await update($, dismissed, () => null)
     }
     return result
   })
 
+  // Idle means no turn and no background agent is running, so nothing is cut off by the swap.
+  on('session.state', { status: 'idle' }, async ($, e, next) => {
+    const path = await read($, swapTo)
+    if (path !== null) {
+      await update($, swapTo, () => null)
+      void takeOver($, path)
+    } else if ((await read($, auto)) === 'asked') {
+      // The turn ended with no handoff: ask again on the next one.
+      await update($, auto, () => 'armed')
+    }
+    return next(e)
+  })
+
+  // Esc during a handoff calls it off until the context shrinks.
+  on('session.stop', async ($, e, next) => {
+    const state = await read($, auto)
+    if (state === 'asking' || state === 'asked') {
+      await update($, auto, () => 'off')
+      await update($, swapTo, () => null)
+    }
+    return next(e)
+  })
+
   on('prompt.submit', async ($, e, next) => {
+    if (PERSON.has(e.origin.kind) && (await read($, swapTo)) !== null) {
+      // The person said more after the handoff was written: it is out of date, so ask for a new one.
+      await update($, swapTo, () => null)
+      await update($, auto, () => 'armed')
+    }
     const note = await read($, pendingNote)
     if (!note || !PERSON.has(e.origin.kind)) return next(e)
     await update($, pendingNote, () => null)
@@ -214,6 +308,8 @@ export const register: Register = on => {
       await update($, pendingNote, () => null)
       await update($, lastTools, () => [])
       await update($, handoffReady, () => false)
+      await update($, auto, () => 'off')
+      await update($, swapTo, () => null)
     }
     return next(e)
   })
