@@ -38,8 +38,14 @@ It is the same Claude Code process and tab with a new session: model, permission
 
 - **The percentage** is of the window `/context` shows, so it is always reached before auto-compact if you stay under about 90.
 - **Esc** while a handoff is being written calls it off until the context shrinks.
-- **A session that starts above the line** is left alone, so two sessions can't swap forever.
+- **Late work is kept:** if a prompt, a message from another session, a scheduled task or any further tool call comes after the handoff was written, the conversation is not cleared. Claude is asked for a new handoff instead, three times at most before it stops until the context shrinks.
+- **The file is checked first:** every session in a folder shares one handoff file, Codex and agy included. If another session replaced it or picked it up, the conversation is not cleared and a toast says why.
+- **No endless swaps:** a session that starts above the line is left alone, and so is one that a swap started with more than 80% of the way to the line already used.
 - **A handoff is not approval:** the fresh session still asks where the handoff says you have to decide.
+
+It only runs in interactive terminal sessions. `claude -p` and SDK runs are left out, and so are coordinators and orchestrators, known by `X_HARNESS_ROLE`, by their folder (`*-coord`, `*-orch`, `coordinator`, `orchestrator`), or by registering that role with `inbox_register`. Set `X_HARNESS_CONTEXT_AUTO_HANDOFF=0` for any other session you want to keep.
+
+The setting is read when Claude Code starts, so restart a running session after you change it.
 
 ## Install
 

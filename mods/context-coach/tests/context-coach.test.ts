@@ -434,6 +434,7 @@ describe('context-coach', () => {
 
   describe('auto handoff', () => {
     const FILE = '/Users/x/.agents/handoffs/-Users-x-wt.abc123def456/latest.md'
+    const SWAPPED = 'swapped'
     const write = { tool: 'Write', file_path: FILE, content: '# Work' } as any
     // The mod does not wait for its own prompt or /clear, so let them land before looking.
     const settle = () => new Promise<void>(r => setTimeout(r, 5))
@@ -444,8 +445,19 @@ describe('context-coach', () => {
     }
 
     // A session with auto handoff at `percent` of a 400K compaction window (the model's own is 1M).
-    async function session($: any, on: On, percent: string | undefined, sent: any[], ran: string[], refuse = { clear: false }) {
+    async function session($: any, on: On, percent: string | undefined, sent: any[], ran: string[], opts: Partial<World> = {}) {
       const toasts: string[] = []
+      const w = Object.assign(opts, { clear: false, mtimeMs: 1_000_000, pickedUp: '', ...opts }) as World
+      on('fs.stat', () => {
+        if (w.mtimeMs === null) throw new Error('fs.stat failed: ENOENT')
+        return { value: { kind: 'file', size: 6, mtimeMs: w.mtimeMs, isLink: false } } as any
+      })
+      on('fs.read', ($, e) => {
+        if (e.path.endsWith('/.picked-up') && w.pickedUp) return { value: w.pickedUp } as any
+        throw new Error('fs.read failed: ENOENT')
+      })
+      // Only the engine may answer with an id, so this skip stands for a swap that went ahead.
+      on('session.load', () => ({ skip: SWAPPED }))
       on('ui.toast', ($, e) => {
         toasts.push(e.text)
         return { value: undefined }
@@ -456,24 +468,59 @@ describe('context-coach', () => {
       on('session.end', ($, e) => ({ sessionId: e.sessionId }) as any)
       on('session.start', ($, e) => ({ cwd: e.cwd }) as any)
       on('command.register', () => ({ value: undefined }) as any)
-      on('tool.call', () => ({ result: {} }) as any)
-      on('env.get', ($, e) => ({
-        value: ((e as any).name ?? (e as any).key) === 'X_HARNESS_CONTEXT_AUTO_HANDOFF' ? percent : undefined,
-      }) as any)
+      on('tool.call', () => ({ result: { staged: w.staged } }) as any)
+      on('env.get', ($, e) => {
+        const name = (e as any).name ?? (e as any).key
+        if (name === 'X_HARNESS_ROLE') return { value: w.role } as any
+        return { value: name === 'X_HARNESS_CONTEXT_AUTO_HANDOFF' ? percent : undefined } as any
+      })
       on('session.usage', () => ({
         value: { context: { tokens: 1, window: 1_000_000, breakdown: { rawMaxTokens: 400_000, categories: [] } } },
       }) as any)
       on('prompt.submit', ($, e) => {
-        if (e.origin.kind === 'plugin') sent.push(e.text)
-        return { text: e.text, context: e.context }
+        const entered = { text: e.text, context: e.context }
+        if (e.origin.kind !== 'plugin') return entered
+        sent.push(e.text)
+        return w.entering ? w.entering.then(() => entered) : entered
       })
-      on('command.run', ($, e) => {
-        if (refuse.clear) throw new Error('a dialog is open')
+      on('command.run', async (_, e) => {
+        if (w.clear) throw new Error('a dialog is open')
+        await w.whileQueued?.()
+        const swapped = await $.session.load({})
+        if (swapped.skip !== SWAPPED) {
+          if (w.rejectsSkip) throw new Error(swapped.skip)
+          return { text: swapped.skip } as any
+        }
         ran.push(e.command)
+        await $.session.end({ reason: 'clear', sessionId: 's', resume: { id: 's' } } as any)
         return { text: '' } as any
       })
-      await $.session.start({ cwd: '/tmp' } as any)
+      await $.session.start({ cwd: w.cwd ?? '/tmp', isInteractive: w.isInteractive ?? true, surface: 'terminal' } as any)
       return toasts
+    }
+
+    /** What the engine beneath the mod answers; a test changes it as it goes. */
+    type World = {
+      clear: boolean
+      mtimeMs: number | null
+      pickedUp: string
+      staged?: boolean
+      role?: string
+      cwd?: string
+      isInteractive?: boolean
+      entering?: Promise<void>
+      whileQueued?: () => Promise<unknown>
+      rejectsSkip?: boolean
+    }
+
+    const from = (kind: string) => ({ text: 'news', wait: false, origin: { kind } }) as any
+
+    // Past the line, with the request in and the handoff written.
+    async function written($: any) {
+      await $.session.measure(measure(100_000))
+      await $.session.measure(measure(280_000))
+      await settle()
+      await $.tool.call(write)
     }
 
     test('asks once past the line, then clears and continues from the handoff', async ($, on) => {
@@ -538,6 +585,7 @@ describe('context-coach', () => {
       await session($, on, '68', sent, ran)
       await $.session.measure(measure(100_000))
       await $.session.measure(measure(280_000))
+      await settle()
       await $.tool.call(write)
       await $.session.stop({ source: 'person' } as any)
       await idle($)
@@ -557,6 +605,7 @@ describe('context-coach', () => {
       await session($, on, '68', sent, ran)
       await $.session.measure(measure(100_000))
       await $.session.measure(measure(280_000))
+      await settle()
       await $.tool.call(write)
       await $.prompt.submit(type('one more thing'))
       await idle($)
@@ -571,10 +620,268 @@ describe('context-coach', () => {
       const toasts = await session($, on, '68', sent, [], { clear: true })
       await $.session.measure(measure(100_000))
       await $.session.measure(measure(280_000))
+      await settle()
       await $.tool.call(write)
       await idle($)
       expect(sent.length).toBe(1)
       expect(toasts[toasts.length - 1]).toMatch(/did not start.*Run \/clear/)
+    })
+
+    for (const kind of ['peer', 'task-notification', 'scheduled-trigger']) {
+      test(`a ${kind} prompt after the handoff was written stops the swap`, async ($, on) => {
+        const sent: string[] = []
+        const ran: string[] = []
+        await session($, on, '68', sent, ran)
+        await written($)
+        await $.prompt.submit(from(kind))
+        await idle($)
+        expect(ran).toEqual([])
+        await $.session.measure(measure(285_000))
+        await settle()
+        expect(sent.length).toBe(2)
+      })
+    }
+
+    test('more work after the handoff was written stops the swap, but reading it back does not', async ($, on) => {
+      const ran: string[] = []
+      await session($, on, '68', [], ran)
+      await written($)
+      await $.tool.call({ tool: 'Bash', command: 'git push' } as any)
+      await idle($)
+      expect(ran).toEqual([])
+
+      await $.session.measure(measure(281_000))
+      await settle()
+      await $.tool.call(write)
+      await $.tool.call({ tool: 'Read', file_path: FILE } as any)
+      await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' } as any)
+      await idle($)
+      expect(ran).toEqual(['clear'])
+    })
+
+    test('a handoff Claude corrects is still the one to continue from', async ($, on) => {
+      const ran: string[] = []
+      const w: Partial<World> = {}
+      await session($, on, '68', [], ran, w)
+      await written($)
+      w.mtimeMs = 2_000_000
+      await $.tool.call(write)
+      w.mtimeMs = 3_000_000
+      await $.tool.call({ tool: 'Edit', file_path: FILE, old_string: 'a', new_string: 'b' } as any)
+      await idle($)
+      expect(ran).toEqual(['clear'])
+    })
+
+    test('a /handoff the person had started before the request entered never clears', async ($, on) => {
+      const ran: string[] = []
+      let enter = () => {}
+      await session($, on, '68', [], ran, { entering: new Promise<void>(r => (enter = r)) })
+      await $.session.measure(measure(100_000))
+      await $.session.measure(measure(280_000))
+      await $.tool.call(write)
+      enter()
+      await idle($)
+      expect(ran).toEqual([])
+    })
+
+    test('a turn that goes on after its last reply stops the swap', async ($, on) => {
+      const ran: string[] = []
+      const next = { tools: [] as string[] }
+      on('turn.step', async function* ($, e) {
+        return {
+          turnId: e.turnId,
+          index: e.index,
+          answer: '',
+          toolUses: next.tools.map(name => ({ name, input: {} })),
+          stopReason: 'end_turn',
+          usage: { input_tokens: 281_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' },
+        } as any
+      })
+      const step = async () => {
+        for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'm', messageCount: 1 } as any) as any) {
+        }
+      }
+      await session($, on, '68', [], ran)
+      await written($)
+      await step()
+      // A Stop hook sent Claude back, to answer a message with no tool call.
+      await step()
+      await idle($)
+      expect(ran).toEqual([])
+
+      await $.session.measure(measure(281_000))
+      await settle()
+      await $.tool.call(write)
+      await step()
+      await idle($)
+      expect(ran).toEqual(['clear'])
+    })
+
+    for (const rejectsSkip of [false, true]) {
+      test(`work that arrives while /clear is queued keeps the conversation (${rejectsSkip ? 'rejected' : 'answered'})`, async ($, on) => {
+        const sent: string[] = []
+        const ran: string[] = []
+        const whileQueued = () => $.prompt.submit(type('wait, one more thing'))
+        const toasts = await session($, on, '68', sent, ran, { whileQueued, rejectsSkip })
+        await written($)
+        await idle($)
+        expect(ran).toEqual([])
+        expect(toasts.filter(t => /did not start/.test(t))).toEqual([])
+        await $.session.measure(measure(285_000))
+        await settle()
+        expect(sent.length).toBe(2)
+      })
+    }
+
+    test('Esc while /clear is queued keeps the conversation', async ($, on) => {
+      const sent: string[] = []
+      const ran: string[] = []
+      await session($, on, '68', sent, ran, { whileQueued: () => $.session.stop({ isTurnRunning: false } as any) })
+      await written($)
+      await idle($)
+      await $.session.measure(measure(285_000))
+      await settle()
+      expect(ran).toEqual([])
+      expect(sent.length).toBe(1)
+    })
+
+    test('a /clear the person types while the fresh session starts goes through', async ($, on) => {
+      const w: Partial<World> = {}
+      await session($, on, '68', [], [], w)
+      await written($)
+      let enter = () => {}
+      w.entering = new Promise<void>(r => (enter = r))
+      await idle($)
+      expect((await $.session.load({})).skip).toBe(SWAPPED)
+      enter()
+      await settle()
+    })
+
+    test('Esc while the request is still waiting to enter holds', async ($, on) => {
+      const sent: string[] = []
+      const ran: string[] = []
+      let enter = () => {}
+      await session($, on, '68', sent, ran, { entering: new Promise<void>(r => (enter = r)) })
+      await $.session.measure(measure(100_000))
+      await $.session.measure(measure(280_000))
+      await $.session.stop({ isTurnRunning: true } as any)
+      enter()
+      await settle()
+      await $.tool.call(write)
+      await idle($)
+      await $.session.measure(measure(290_000))
+      await settle()
+      expect(ran).toEqual([])
+      expect(sent.length).toBe(1)
+    })
+
+    test('stops asking after three requests that led nowhere', async ($, on) => {
+      const sent: string[] = []
+      const toasts = await session($, on, '68', sent, [])
+      await $.session.measure(measure(100_000))
+      for (let i = 0; i < 8; i++) {
+        await $.session.measure(measure(280_000 + i))
+        await idle($)
+      }
+      expect(sent.length).toBe(3)
+      expect(toasts.filter(t => /3 requests/.test(t)).length).toBe(1)
+    })
+
+    test('a fresh session that starts close to the line does not swap again, one with room does', async ($, on) => {
+      const ran: string[] = []
+      await session($, on, '68', [], ran)
+      await written($)
+      await idle($)
+      expect(ran.length).toBe(1)
+
+      await $.session.measure(measure(265_000))
+      await $.session.measure(measure(280_000))
+      await settle()
+      await $.tool.call(write)
+      await idle($)
+      expect(ran.length).toBe(1)
+
+      await written($)
+      await idle($)
+      expect(ran.length).toBe(2)
+    })
+
+    const LEFT_OUT: [string, Partial<World>][] = [
+      ['a headless run', { isInteractive: false }],
+      ['a coordinator', { role: 'coordinator' }],
+      ['an orchestrator', { role: 'orchestrator' }],
+      ['a coordinator known by its folder', { cwd: '/w/app-worktrees/branches/web-coord' }],
+    ]
+    for (const [who, opts] of LEFT_OUT) {
+      test(`leaves ${who} alone`, async ($, on) => {
+        const sent: string[] = []
+        await session($, on, '68', sent, [], opts)
+        await written($)
+        expect(sent).toEqual([])
+      })
+    }
+
+    test('a session that registers as a coordinator later is left alone from then on', async ($, on) => {
+      const sent: string[] = []
+      await session($, on, '68', sent, [])
+      await $.session.measure(measure(100_000))
+      await $.tool.call({ tool: 'mcp__x-harness__inbox_register', role: 'coordinator' } as any)
+      await $.session.measure(measure(280_000))
+      await settle()
+      expect(sent).toEqual([])
+    })
+
+    const UNSAFE: [string, (w: Partial<World>) => void][] = [
+      ['was replaced', w => void (w.mtimeMs = 2_000_000)],
+      ['is gone', w => void (w.mtimeMs = null)],
+      ['cannot be looked at', w => void (w.mtimeMs = 0)],
+      ['was picked up by another session', w => void (w.pickedUp = '1000\n')],
+    ]
+    for (const [what, change] of UNSAFE) {
+      test(`keeps the conversation when the handoff ${what}`, async ($, on) => {
+        const ran: string[] = []
+        const w: Partial<World> = {}
+        const toasts = await session($, on, '68', [], ran, w)
+        await written($)
+        change(w)
+        await idle($)
+        expect(ran).toEqual([])
+        expect(toasts[toasts.length - 1]).toMatch(/not cleared/)
+      })
+    }
+
+    test('a write held for review, or made by a subagent, is not a handoff', async ($, on) => {
+      const ran: string[] = []
+      const w: Partial<World> = { staged: true }
+      await session($, on, '68', [], ran, w)
+      await written($)
+      await idle($)
+      expect(ran).toEqual([])
+
+      w.staged = false
+      await $.session.measure(measure(281_000))
+      await settle()
+      await $.tool.call({ ...write, agentId: 'a1' })
+      await idle($)
+      expect(ran).toEqual([])
+    })
+
+    test('a failed /clear does not ask for another handoff', async ($, on) => {
+      const sent: string[] = []
+      await session($, on, '68', sent, [], { clear: true })
+      await written($)
+      await idle($)
+      await idle($)
+      await $.session.measure(measure(290_000))
+      await settle()
+      expect(sent.length).toBe(1)
+    })
+
+    test('a percentage under 1 is off', async ($, on) => {
+      on('command.list', () => ({ value: [] }) as any)
+      await session($, on, '0.5', [], [])
+      const { text } = await $.command.run({ command: 'context-coach' } as any)
+      expect(text).not.toContain('Auto handoff')
     })
   })
 
